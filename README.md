@@ -2,6 +2,8 @@
 
 Personal app for recording purchases made while out and about, to spot Ant Expenses. Domain language lives in [`CONTEXT.md`](CONTEXT.md); architecture decisions live in [`docs/adr/`](docs/adr/).
 
+> **Notice: migration to Rust.** This project will be migrated to Rust. The current TypeScript/Node.js implementation is transitional; the plan and decisions will be recorded in [`docs/adr/`](docs/adr/).
+
 ## Requirements
 
 - Node.js 24+
