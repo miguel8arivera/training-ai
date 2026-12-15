@@ -1,0 +1,141 @@
+name: Cleanup stale branches
+
+# Weekly cleanup of branches that are no longer in use.
+#  - Deletes branches already merged (normal merge or squash/rebase merge) and older than MIN_AGE_DAYS.
+#  - Only REPORTS branches without merge that have been inactive for STALE_DAYS (never deletes them).
+#  - Never touches the default branch, protected branches, branches with an open PR,
+#    or branch names outside the allowlist below.
+#
+# Safety: scheduled runs are DRY-RUN until you change 'true' to 'false' in DRY_RUN below.
+# Manual runs (Actions > Run workflow) let you choose dry_run each time (default: true).
+# Every deleted branch is logged with its SHA in the job summary so it can be restored:
+#   gh api -X POST repos/<owner>/<repo>/git/refs -f ref=refs/heads/<branch> -f sha=<sha>
+
+on:
+  schedule:
+    - cron: "0 9 * * 1" # Mondays 09:00 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only report, do not delete"
+        type: boolean
+        default: true
+      min_age_days:
+        description: "Minimum age (days since last commit) before a merged branch is deleted"
+        type: string
+        default: "14"
+      stale_days:
+        description: "Inactivity (days) after which an unmerged branch is reported as stale"
+        type: string
+        default: "90"
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: cleanup-stale-branches
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Delete merged branches, report stale ones
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      # Scheduled runs: change 'true' to 'false' to enable real deletion.
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) || 'true' }}
+      MIN_AGE_DAYS: ${{ github.event_name == 'workflow_dispatch' && inputs.min_age_days || '14' }}
+      STALE_DAYS: ${{ github.event_name == 'workflow_dispatch' && inputs.stale_days || '90' }}
+      # A branch counts as merged if it has no commits that are missing from ANY of these branches.
+      BASES: "main dev"
+    steps:
+      - name: Evaluate branches
+        run: |
+          set -uo pipefail
+
+          owner="${REPO%%/*}"
+          default_branch="$(gh api "repos/$REPO" --jq .default_branch)"
+          recent_cutoff="$(date -u -d "$MIN_AGE_DAYS days ago" +%Y-%m-%dT%H:%M:%SZ)"
+          stale_cutoff="$(date -u -d "$STALE_DAYS days ago" +%Y-%m-%dT%H:%M:%SZ)"
+          deleted=0; would_delete=0; kept=0; stale=0; failed=0
+
+          {
+            echo "## Branch cleanup (dry-run: $DRY_RUN, min age: $MIN_AGE_DAYS d, stale: $STALE_DAYS d)"
+            echo
+            echo "| Branch | Last commit | Result | SHA |"
+            echo "|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          row() { echo "| \`$1\` | $2 | $3 | \`$4\` |" >> "$GITHUB_STEP_SUMMARY"; }
+
+          while IFS=$'\t' read -r name protected sha; do
+            [ -z "$name" ] && continue
+
+            if [ "$name" = "$default_branch" ] || [ "$protected" = "true" ]; then
+              continue
+            fi
+
+            # Allowlist: only these patterns are ever deleted.
+            case "$name" in
+              feature/*|fix/*|chore/*|refactor/*|docs/*|test/*|epic/*|epic-*) ;;
+              *) echo "Keep '$name': not in the deletion allowlist."; kept=$((kept+1)); continue ;;
+            esac
+
+            open_prs="$(gh api "repos/$REPO/pulls?state=open&head=$owner:$name" --jq length)" || { echo "::warning::Could not read PRs of '$name'. Keeping it."; kept=$((kept+1)); continue; }
+            if [ "$open_prs" != "0" ]; then
+              echo "Keep '$name': it has an open PR."; kept=$((kept+1)); continue
+            fi
+
+            last_date="$(gh api "repos/$REPO/commits/$sha" --jq .commit.committer.date)" || { echo "::warning::Could not read commit of '$name'. Keeping it."; kept=$((kept+1)); continue; }
+
+            # Merged = no commits missing from one of the base branches (regular merge) ...
+            merged=false
+            for base in $BASES; do
+              [ "$base" = "$name" ] && continue
+              ahead="$(gh api "repos/$REPO/compare/$base...$name" --jq .ahead_by 2>/dev/null || echo "")"
+              if [ "$ahead" = "0" ]; then merged=true; break; fi
+            done
+            # ... or a merged PR whose head is exactly the current tip (squash/rebase merge).
+            if [ "$merged" = false ]; then
+              squashed="$(gh api "repos/$REPO/pulls?state=closed&head=$owner:$name" --jq "[.[] | select(.merged_at != null and .head.sha == \"$sha\")] | length" 2>/dev/null || echo 0)"
+              [ "$squashed" != "0" ] && merged=true
+            fi
+
+            if [ "$merged" = true ]; then
+              if [[ "$last_date" > "$recent_cutoff" ]]; then
+                echo "Keep '$name': merged but last commit is newer than $MIN_AGE_DAYS days."
+                kept=$((kept+1)); row "$name" "${last_date:0:10}" "kept (merged, too recent)" "$sha"; continue
+              fi
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "[dry-run] Would delete '$name' ($sha)."
+                would_delete=$((would_delete+1)); row "$name" "${last_date:0:10}" "would delete (dry-run)" "$sha"; continue
+              fi
+              err="$(mktemp)"
+              if gh api -X DELETE "repos/$REPO/git/refs/heads/$name" 2>"$err"; then
+                echo "Deleted '$name' ($sha)."
+                deleted=$((deleted+1)); row "$name" "${last_date:0:10}" "deleted" "$sha"
+              elif grep -qE "HTTP (404|422)" "$err"; then
+                echo "::warning::'$name' could not be deleted (already gone or protected by a rule): $(cat "$err")"
+                kept=$((kept+1)); row "$name" "${last_date:0:10}" "not deleted (404/422)" "$sha"
+              else
+                cat "$err" >&2
+                echo "::error::Failed to delete '$name'."
+                failed=$((failed+1)); row "$name" "${last_date:0:10}" "FAILED" "$sha"
+              fi
+            elif [[ "$last_date" < "$stale_cutoff" ]]; then
+              echo "Stale (not merged, inactive since ${last_date:0:10}): '$name'. Reported only."
+              stale=$((stale+1)); row "$name" "${last_date:0:10}" "STALE - review manually (not deleted)" "$sha"
+            else
+              kept=$((kept+1))
+            fi
+          done < <(gh api --paginate "repos/$REPO/branches?per_page=100" --jq '.[] | [.name, .protected, .commit.sha] | @tsv')
+
+          {
+            echo
+            echo "**Deleted:** $deleted | **Would delete (dry-run):** $would_delete | **Stale (report only):** $stale | **Kept:** $kept | **Failed:** $failed"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          [ "$failed" -eq 0 ]
